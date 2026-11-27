@@ -1,15 +1,18 @@
 # reserve-watch
 
-Наблюдатели автопереключения StormFinance на резервный сервер (Beads `stormpay-j2u`).
+Наблюдатели автопереключения StormFinance на резервный сервер (Beads `stormpay-j2u`). RESERVE раз в минуту
+спрашивает оба; каждый проверяет основной сервер в момент запроса из своей сети.
 
 - `worker.js` — Cloudflare Worker `reserve-watch` (аккаунт владельца, `*.stormfin-watch.workers.dev`).
-  `GET /vote` — проверяет основной сервер в момент запроса и отдаёт последний голос GitHub; `POST /gh-vote` — принимает голос GitHub.
+  `GET /vote` — проверяет основной сервер в момент запроса.
   `POST /fence` (`?dry_run=1` — без действия) — выключает основной сервер через API Contabo, только если Worker сам видит
   его мёртвым и адрес сервера в Contabo совпадает с `MAIN_IP`. Ключи Contabo — только секреты Worker.
-  Оба пути закрыты секретами. Выкладка — через API Cloudflare (multipart upload, привязки `VOTES` KV, `MAIN_IP`, `VOTE_SECRET`, `GH_SECRET`).
-- `.github/workflows/vote.yml` — запасной голос раз в 5 минут. Секреты репозитория: `MAIN_IP`, `VOTE_URL`, `GH_VOTE_SECRET`.
+  Оба пути закрыты секретами. Выкладка — через API Cloudflare (multipart upload, `keep_bindings: ["secret_text"]`).
+- `netlify/functions/vote.js` — функция Netlify (сайт `stormfin-reserve-watch`, сеть Amazon, `us-east-2`).
+  `GET /.netlify/functions/vote` с секретом — та же проверка из другой сети. Переменные сайта: `VOTE_SECRET`, `MAIN_IP`.
+  Выкладка — API Netlify (deploy с `functions: {vote: sha256(zip)}`, zip с `vote.js`). Защита сайта входом Netlify
+  (`sso_login`) выключена, иначе функция недоступна снаружи.
 
-Публичный репозиторий: у публичных репозиториев минуты Actions бесплатны. GitHub выключает расписание
-после 60 дней без активности в репозитории — решатель на резервном сервере тревожит, если голос GitHub устарел.
+Голос GitHub Actions убран 2026-11-27: запуски по расписанию не происходили.
 
 Описание схемы — Obsidian, `01 Projects/RESERVE SERVER/`.

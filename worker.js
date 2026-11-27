@@ -1,7 +1,6 @@
 // Наблюдатель автопереключения StormFinance (stormpay-j2u): второй голос из трёх.
 // RESERVE каждую минуту спрашивает GET /vote; Worker в тот же момент сам проверяет MAIN из сети Cloudflare.
-// GitHub Actions сдаёт свой голос через POST /gh-vote, он хранится в KV (лимит бесплатных записей KV —
-// 1000 в сутки, поэтому голос Cloudflare не пишется в KV, а считается на запрос).
+// Третий голос — функция Netlify (netlify/functions/vote.js), RESERVE спрашивает её напрямую.
 // «MAIN мёртв» = не открываются ни TCP 22, ни TCP 443 по IP: падение одного сайта не повод выключать весь сервер.
 import { connect } from 'cloudflare:sockets';
 
@@ -100,15 +99,8 @@ export default {
 
     if (request.method === 'GET' && pathname === '/vote') {
       if (!(await authorized(request, env.VOTE_SECRET))) return json({ error: 'unauthorized' }, 401);
-      const [main, gh] = await Promise.all([probeMain(env), env.VOTES.get('gh', 'json')]);
       const now = Date.now();
-      return json({
-        observer: 'cloudflare',
-        ts: now,
-        colo: request.cf?.colo ?? null,
-        main,
-        gh: gh ? { ...gh, age_s: Math.round((now - gh.ts) / 1000) } : null,
-      });
+      return json({ observer: 'cloudflare', ts: now, colo: request.cf?.colo ?? null, main: await probeMain(env) });
     }
 
     if (request.method === 'POST' && pathname === '/fence') {
@@ -119,21 +111,6 @@ export default {
       } catch (e) {
         return json({ fenced: false, error: String(e.message || e) }, 502);
       }
-    }
-
-    if (request.method === 'POST' && pathname === '/gh-vote') {
-      if (!(await authorized(request, env.GH_SECRET))) return json({ error: 'unauthorized' }, 401);
-      let body;
-      try {
-        body = await request.json();
-      } catch {
-        return json({ error: 'bad json' }, 400);
-      }
-      const keys = ['dead', 'tcp22', 'tcp443'];
-      if (!body || keys.some((k) => typeof body[k] !== 'boolean')) return json({ error: 'bad vote' }, 400);
-      const vote = Object.fromEntries(keys.map((k) => [k, body[k]]));
-      await env.VOTES.put('gh', JSON.stringify({ ...vote, ts: Date.now() }));
-      return json({ ok: true });
     }
 
     return json({ error: 'not found' }, 404);

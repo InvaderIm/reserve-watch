@@ -47,6 +47,53 @@ async function probeMain(env) {
   return { tcp22, tcp443, site, api, dead: !tcp22 && !tcp443 };
 }
 
+// Ключи Contabo живут только здесь, а не на RESERVE: Worker выключает MAIN, только если сам видит его мёртвым
+// и адрес сервера в Contabo совпадает с MAIN_IP. Взломанный RESERVE не может выключить живой MAIN.
+async function contaboToken(env) {
+  const r = await fetch('https://auth.contabo.com/auth/realms/contabo/protocol/openid-connect/token', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'password',
+      client_id: env.CONTABO_CLIENT_ID,
+      client_secret: env.CONTABO_CLIENT_SECRET,
+      username: env.CONTABO_API_USER,
+      password: env.CONTABO_API_PASSWORD,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!r.ok) throw new Error(`contabo auth ${r.status}`);
+  return (await r.json()).access_token;
+}
+
+async function contabo(token, method, path) {
+  const r = await fetch(`https://api.contabo.com/v1${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'x-request-id': crypto.randomUUID(), 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) throw new Error(`contabo ${method} ${path} ${r.status}`);
+  return r.json();
+}
+
+async function fence(env, dryRun) {
+  const main = await probeMain(env);
+  if (!main.dead) return json({ fenced: false, refused: 'main alive', main }, 409);
+  const token = await contaboToken(env);
+  const instance = async () => (await contabo(token, 'GET', `/compute/instances/${env.CONTABO_INSTANCE_ID}`)).data[0];
+  let inst = await instance();
+  if (inst.ipConfig?.v4?.ip !== env.MAIN_IP) return json({ fenced: false, refused: 'ip mismatch', status: inst.status }, 409);
+  if (inst.status === 'stopped') return json({ fenced: true, status: inst.status, main });
+  if (dryRun) return json({ fenced: false, dry_run: true, would_stop: true, status: inst.status, main });
+  await contabo(token, 'POST', `/compute/instances/${env.CONTABO_INSTANCE_ID}/actions/stop`);
+  for (let i = 0; i < 6 && inst.status !== 'stopped'; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    inst = await instance();
+  }
+  // RESERVE повторяет запрос, пока не получит fenced: true.
+  return json({ fenced: inst.status === 'stopped', status: inst.status, main });
+}
+
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
@@ -62,6 +109,16 @@ export default {
         main,
         gh: gh ? { ...gh, age_s: Math.round((now - gh.ts) / 1000) } : null,
       });
+    }
+
+    if (request.method === 'POST' && pathname === '/fence') {
+      if (!(await authorized(request, env.FENCE_SECRET))) return json({ error: 'unauthorized' }, 401);
+      const dryRun = new URL(request.url).searchParams.get('dry_run') === '1';
+      try {
+        return await fence(env, dryRun);
+      } catch (e) {
+        return json({ fenced: false, error: String(e.message || e) }, 502);
+      }
     }
 
     if (request.method === 'POST' && pathname === '/gh-vote') {

@@ -7,7 +7,10 @@
   `GET /vote` — проверяет основной сервер в момент запроса.
   `POST /fence` (`?dry_run=1` — без действия) — выключает основной сервер через API Contabo, только если Worker сам видит
   его мёртвым и адрес сервера в Contabo совпадает с `MAIN_IP`. Ключи Contabo — только секреты Worker.
-  Оба пути закрыты секретами. Выкладка — через API Cloudflare (multipart upload, `keep_bindings: ["secret_text"]`).
+  `POST /dns` (`?dry_run=1` — только проверка и чтение записей) — переводит A-записи `stormpay.online`, `www`, `api`, `tma`
+  на `RESERVE_IP` через API GoDaddy, только если MAIN выключен в Contabo и Worker сам видит его мёртвым.
+  Ключ GoDaddy (на весь аккаунт) — только секрет Worker. Оба пути закрыты секретом `FENCE_SECRET`.
+  Выкладка — через API Cloudflare (multipart upload, `keep_bindings: ["secret_text"]`).
 - `netlify/functions/vote.js` — функция Netlify (сайт `stormfin-reserve-watch`, сеть Amazon, `us-east-2`).
   `GET /.netlify/functions/vote` с секретом — та же проверка из другой сети. Переменные сайта: `VOTE_SECRET`, `MAIN_IP`.
   Выкладка — API Netlify (deploy с `functions: {vote: sha256(zip)}`, zip с `vote.js`). Защита сайта входом Netlify

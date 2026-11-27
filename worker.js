@@ -145,6 +145,21 @@ async function switchDns(env, to, dryRun) {
   return json({ switched: pointsTo(after, target), ...report, after: ips(after) });
 }
 
+// Cron раз в 10 минут: MAIN, выключенный при переключении, включается сам — иначе возврат на MAIN не начнётся.
+// Только когда аренда у RESERVE (все A-записи на RESERVE_IP) и MAIN в Contabo выключен. На включившемся MAIN
+// StormFinance не стартует, пока домен указывает на RESERVE (stormfinance-hold, проверка аренды в rates-api).
+async function powerOn(env, dryRun) {
+  const [records, token] = await Promise.all([aRecords(env), contaboToken(env)]);
+  const inst = (await contabo(token, 'GET', `/compute/instances/${env.CONTABO_INSTANCE_ID}`)).data[0];
+  const refused = !pointsTo(records, env.RESERVE_IP)
+    ? 'lease not on reserve'
+    : inst.ipConfig?.v4?.ip !== env.MAIN_IP ? 'ip mismatch' : inst.status !== 'stopped' ? 'main not stopped' : null;
+  const report = { status: inst.status, records: ips(records) };
+  if (refused || dryRun) return { started: false, refused, dry_run: dryRun, ...report };
+  await contabo(token, 'POST', `/compute/instances/${env.CONTABO_INSTANCE_ID}/actions/start`);
+  return { started: true, ...report };
+}
+
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
@@ -169,6 +184,20 @@ export default {
       }
     }
 
+    // Только проверка того, что сделал бы cron (ключ RESERVE); включает MAIN только расписание.
+    if (request.method === 'POST' && pathname === '/poweron') {
+      if (!(await authorized(request, env.FENCE_SECRET))) return json({ error: 'unauthorized' }, 401);
+      try {
+        return json(await powerOn(env, true));
+      } catch (e) {
+        return json({ started: false, error: String(e.message || e) }, 502);
+      }
+    }
+
     return json({ error: 'not found' }, 404);
+  },
+
+  async scheduled(event, env) {
+    console.log(JSON.stringify(await powerOn(env, false)));
   },
 };

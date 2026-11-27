@@ -12,6 +12,8 @@
   `to=reserve` (по умолчанию, ключ `FENCE_SECRET`) — только если MAIN выключен в Contabo и Worker сам видит его мёртвым.
   `to=main` (ключ `MAIN_SECRET`, им пользуется MAIN при возврате) — только если MAIN включён и жив; что запись на RESERVE
   остановлена, обеспечивает вызывающий. Токен Cloudflare `CF_DNS_TOKEN` и зона `CF_ZONE_ID` — только у Worker.
+  Cron раз в 10 минут — включает MAIN в Contabo, если он выключен, а все A-записи указывают на RESERVE (аренда у RESERVE):
+  без этого возврат на MAIN не начнётся. `POST /poweron` (ключ `FENCE_SECRET`) — только показать, что сделал бы cron.
   Выкладка — через API Cloudflare (multipart upload, `keep_bindings: ["secret_text"]`).
 - `netlify/functions/vote.js` — функция Netlify (сайт `stormfin-reserve-watch`, сеть Amazon, `us-east-2`).
   `GET /.netlify/functions/vote` с секретом — та же проверка из другой сети. Переменные сайта: `VOTE_SECRET`, `MAIN_IP`.

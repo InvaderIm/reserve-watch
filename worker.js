@@ -40,8 +40,9 @@ async function probeMain(env) {
     tcpOpen(env.MAIN_IP, 22),
     tcpOpen(env.MAIN_IP, 443),
     // Только для отчёта: после переключения DNS эти адреса смотрят уже на RESERVE.
-    httpStatus('https://stormpay.online/'),
-    httpStatus('https://api.stormpay.online/auth/v1/health'),
+    // 4 с, не больше TCP-проверки: RESERVE ждёт ответ /vote 8 с, иначе при мёртвом MAIN голос — «нет ответа».
+    httpStatus('https://stormpay.online/', 4000),
+    httpStatus('https://api.stormpay.online/auth/v1/health', 4000),
   ]);
   return { tcp22, tcp443, site, api, dead: !tcp22 && !tcp443 };
 }
@@ -69,6 +70,8 @@ async function contabo(token, method, path) {
   const r = await fetch(`https://api.contabo.com/v1${path}`, {
     method,
     headers: { authorization: `Bearer ${token}`, 'x-request-id': crypto.randomUUID(), 'content-type': 'application/json' },
+    // Contabo отвечает 400 на пустое тело при content-type JSON (actions/stop, actions/start).
+    body: method === 'POST' ? '{}' : undefined,
     signal: AbortSignal.timeout(15000),
   });
   if (!r.ok) throw new Error(`contabo ${method} ${path} ${r.status}`);

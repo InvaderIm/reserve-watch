@@ -93,35 +93,37 @@ async function fence(env, dryRun) {
   return json({ fenced: inst.status === 'stopped', status: inst.status, main });
 }
 
-// DNS StormFinance переводится на RESERVE только при выключенном в Contabo MAIN: иначе часть клиентов попадёт на вторую
-// живую копию. Ключ GoDaddy действует на весь аккаунт, поэтому живёт здесь, а не на RESERVE; адрес назначения — RESERVE_IP.
+// Записи домена ведёт Cloudflare DNS (TTL 60 с, без прокси). Адрес в записях — «аренда»: StormFinance основной там,
+// куда указывает домен; бот и фоновые задачи на другом сервере не работают.
+// На RESERVE — только при выключенном в Contabo MAIN, иначе часть клиентов попадёт на вторую живую копию.
+// На MAIN — только при живом и включённом MAIN; что запись на RESERVE уже остановлена, обеспечивает вызывающий.
 const DOMAIN = 'stormpay.online';
-const DNS_NAMES = ['@', 'www', 'api', 'tma'];
+const DNS_NAMES = [DOMAIN, `www.${DOMAIN}`, `api.${DOMAIN}`, `tma.${DOMAIN}`];
+const DNS_TTL = 60;
 
-async function godaddy(env, method, name, body) {
-  const r = await fetch(`https://api.godaddy.com/v1/domains/${DOMAIN}/records/A/${encodeURIComponent(name)}`, {
+async function cf(env, method, path, body) {
+  const r = await fetch(`https://api.cloudflare.com/client/v4/zones/${env.CF_ZONE_ID}${path}`, {
     method,
-    headers: {
-      authorization: `sso-key ${env.GODADDY_KEY}:${env.GODADDY_SECRET}`,
-      accept: 'application/json',
-      'content-type': 'application/json',
-    },
+    headers: { authorization: `Bearer ${env.CF_DNS_TOKEN}`, 'content-type': 'application/json' },
     body: body && JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
-  if (!r.ok) throw new Error(`godaddy ${method} ${name} ${r.status}`);
-  return method === 'GET' ? r.json() : null;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.success) throw new Error(`cloudflare ${method} ${path.split('?')[0]} ${r.status}`);
+  return data.result;
 }
 
 async function aRecords(env) {
-  const lists = await Promise.all(DNS_NAMES.map((name) => godaddy(env, 'GET', name)));
-  return Object.fromEntries(DNS_NAMES.map((name, i) => [name, lists[i].map((rec) => rec.data)]));
+  const all = await cf(env, 'GET', `/dns_records?type=A&per_page=100`);
+  return Object.fromEntries(DNS_NAMES.map((name) => [name, all.filter((rec) => rec.name === name)]));
 }
 
-const onReserve = (records, ip) => Object.values(records).every((v) => v.length === 1 && v[0] === ip);
+const ips = (records) => Object.fromEntries(Object.entries(records).map(([name, list]) => [name, list.map((rec) => rec.content)]));
+const pointsTo = (records, ip) => Object.values(records).every((list) => list.length === 1 && list[0].content === ip);
 
-// dry_run проверяет всё (голос, Contabo, чтение GoDaddy) и ничего не меняет — годится и при живом MAIN.
-async function switchDns(env, dryRun) {
+// dry_run проверяет всё (голос, Contabo, чтение записей) и ничего не меняет.
+async function switchDns(env, to, dryRun) {
+  const target = to === 'main' ? env.MAIN_IP : env.RESERVE_IP;
   // Сначала проверка MAIN: у мёртвого MAIN её соединения висят до таймаута, а Worker держит не больше 6 соединений сразу.
   const main = await probeMain(env);
   const [inst, before] = await Promise.all([
@@ -129,13 +131,18 @@ async function switchDns(env, dryRun) {
     aRecords(env),
   ]);
   const ipOk = inst.ipConfig?.v4?.ip === env.MAIN_IP;
-  const refused = !main.dead ? 'main alive' : !ipOk ? 'ip mismatch' : inst.status !== 'stopped' ? 'main not stopped' : null;
-  if (dryRun) return json({ switched: false, dry_run: true, would_refuse: refused, status: inst.status, target: env.RESERVE_IP, before, main });
-  if (refused) return json({ switched: false, refused, status: inst.status, before, main }, 409);
-  const stale = DNS_NAMES.filter((name) => !(before[name].length === 1 && before[name][0] === env.RESERVE_IP));
-  await Promise.all(stale.map((name) => godaddy(env, 'PUT', name, [{ data: env.RESERVE_IP, ttl: 600 }])));
+  const refused = !ipOk
+    ? 'ip mismatch'
+    : to === 'main'
+      ? main.dead ? 'main dead' : inst.status !== 'running' ? 'main not running' : null
+      : !main.dead ? 'main alive' : inst.status !== 'stopped' ? 'main not stopped' : null;
+  const report = { to, target, status: inst.status, before: ips(before), main };
+  if (dryRun) return json({ switched: false, dry_run: true, would_refuse: refused, ...report });
+  if (refused) return json({ switched: false, refused, ...report }, 409);
+  const stale = Object.values(before).flat().filter((rec) => rec.content !== target || rec.ttl !== DNS_TTL || rec.proxied);
+  await Promise.all(stale.map((rec) => cf(env, 'PATCH', `/dns_records/${rec.id}`, { content: target, ttl: DNS_TTL, proxied: false })));
   const after = await aRecords(env);
-  return json({ switched: onReserve(after, env.RESERVE_IP), before, after });
+  return json({ switched: pointsTo(after, target), ...report, after: ips(after) });
 }
 
 export default {
@@ -148,11 +155,15 @@ export default {
       return json({ observer: 'cloudflare', ts: now, colo: request.cf?.colo ?? null, main: await probeMain(env) });
     }
 
+    // /fence и /dns?to=reserve — ключ RESERVE; /dns?to=main — отдельный ключ MAIN (возврат ведёт сам MAIN).
     if (request.method === 'POST' && (pathname === '/fence' || pathname === '/dns')) {
-      if (!(await authorized(request, env.FENCE_SECRET))) return json({ error: 'unauthorized' }, 401);
-      const dryRun = new URL(request.url).searchParams.get('dry_run') === '1';
+      const params = new URL(request.url).searchParams;
+      const to = pathname === '/dns' ? params.get('to') || 'reserve' : null;
+      if (to && to !== 'reserve' && to !== 'main') return json({ error: 'bad target' }, 400);
+      if (!(await authorized(request, to === 'main' ? env.MAIN_SECRET : env.FENCE_SECRET))) return json({ error: 'unauthorized' }, 401);
+      const dryRun = params.get('dry_run') === '1';
       try {
-        return await (pathname === '/fence' ? fence(env, dryRun) : switchDns(env, dryRun));
+        return await (pathname === '/fence' ? fence(env, dryRun) : switchDns(env, to, dryRun));
       } catch (e) {
         return json({ fenced: false, switched: false, error: String(e.message || e) }, 502);
       }
